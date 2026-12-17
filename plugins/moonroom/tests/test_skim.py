@@ -209,9 +209,17 @@ class SkimEndToEnd(unittest.TestCase):
             keys = {t["key"] for t in todo}
             self.assertEqual(keys, {"talk@0.30", "talk@6.20"})
             with open(os.path.join(d, "e.json"), "w") as f:
-                json.dump({"talk@6.20": {"words": "amused", "voice": "annoyed"}, "talk@0.30": {"words": "angry", "face": "angry"}}, f)
-            code, out, err = skim(d, "emotion", "--import", os.path.join(d, "e.json"))
-            self.assertEqual(code, 0, err)
+                json.dump({"talk@6.20": {"words": "amused", "voice": "annoyed", "tone": "sarcastic"}, "talk@0.30": {"words": "angry", "face": "angry"}}, f)
+            home = tempfile.mkdtemp()
+            r = subprocess.run([sys.executable, "-P", SKIM, "-C", d, "emotion", "--import", os.path.join(d, "e.json")],
+                               capture_output=True, text=True, env={**os.environ, "MOONROOM_HOME": home})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("1 tone labels", r.stdout)
+            lab = [json.loads(x) for x in open(os.path.join(home, "voice_labels.jsonl"))]
+            self.assertEqual(lab[0]["tone"], "sarcastic")
+            self.assertIsNotNone(lab[0]["contour"])
+            self.assertEqual(os.stat(os.path.join(home, "voice_labels.jsonl")).st_mode & 0o777, 0o600)
+            shutil.rmtree(home, ignore_errors=True)
             idx = json.load(open(os.path.join(d, "skim", "index.json")))
             shots = {s["id"]: s for c in idx["clips"] for s in c["shots"]}
             self.assertIn("possible-sarcasm", shots["talk_s003"]["emotion"]["tags"])
@@ -296,6 +304,53 @@ class Pure(unittest.TestCase):
         self.assertAlmostEqual(flat["pitch"], 180, delta=10)
         self.assertEqual(flat["wps"], 2.0)
         self.assertEqual(lively["style"], "animated")
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg not installed")
+    def test_voice_features_contour_and_pauses(self):
+        np = self.m.try_import("numpy")
+        if not np:
+            self.skipTest("numpy not installed")
+        def pcm(expr, d=3):
+            return subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", f"aevalsrc='{expr}':s=16000:d={d}",
+                                   "-ac", "1", "-f", "s16le", "-"], capture_output=True, check=True).stdout
+        rising = self.m.voice_features(pcm("0.4*sin(2*PI*(120*t+30*t*t))"), "a b c", 3.0, 1.2, np)
+        self.assertGreater(rising["contour"]["pitch_change_st"], 4)
+        gap = self.m.voice_features(pcm("0.4*sin(2*PI*200*t)*(lt(t,1)+gt(t,1.8))"), "a b", 3.0, None, np)
+        self.assertAlmostEqual(gap["contour"]["pause_inside"], 0.8, delta=0.15)
+        base = {"wps": (2.5, 0.3), "pitch_range_st": (4.0, 1.0)}
+        words = self.m.voice_summary({"contour": {**rising["contour"], "wps": 1.2, "pitch_range_st": 0.5}}, base)
+        self.assertIn("rises", words)
+        self.assertIn("1.2 s pause before", words)
+        self.assertIn("slow", words)
+        self.assertIn("monotone", words)
+
+    def test_learn_and_predict_personal_model(self):
+        if not (self.m.try_import("numpy") and self.m.try_import("sklearn")):
+            self.skipTest("numpy/scikit-learn not installed")
+        import random
+        home = tempfile.mkdtemp()
+        try:
+            rnd = random.Random(1)
+            with open(os.path.join(home, "voice_labels.jsonl"), "w") as f:
+                for i in range(40):
+                    tone = "sarcastic" if i % 2 else "excited"
+                    c = {k: rnd.gauss(0, 1) for k in self.m.CONTOUR_KEYS}
+                    c["pitch_range_st"] = (1.0 if tone == "sarcastic" else 7.0) + rnd.gauss(0, 0.5)
+                    c["pitch_change_st"] = (-4.0 if tone == "sarcastic" else 3.0) + rnd.gauss(0, 0.7)
+                    f.write(json.dumps({"project": "/p", "key": f"k{i}", "speaker": "me", "tone": tone, "contour": c, "egemaps": None}) + "\n")
+            env = {**os.environ, "MOONROOM_HOME": home}
+            r = subprocess.run([sys.executable, "-P", SKIM, "learn"], capture_output=True, text=True, env=env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            model = json.load(open(os.path.join(home, "voice-models", "me.json")))
+            self.assertGreaterEqual(model["cv_accuracy"], 0.9)
+            np = self.m.try_import("numpy")
+            flat = {"contour": {k: 0.0 for k in self.m.CONTOUR_KEYS} | {"pitch_range_st": 1.2, "pitch_change_st": -3.5}}
+            self.assertEqual(self.m.personal_predict(model, flat, np)["label"], "sarcastic")
+            r = subprocess.run([sys.executable, "-P", SKIM, "learn", "--speaker", "nobody"], capture_output=True, text=True, env=env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("not enough labelled lines", r.stderr)
+        finally:
+            shutil.rmtree(home, ignore_errors=True)
 
 
 if __name__ == "__main__":

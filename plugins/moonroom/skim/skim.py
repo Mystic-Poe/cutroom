@@ -10,7 +10,8 @@ Subcommands:
   init        write skim/config.json with defaults
   scan        shots, quality, stills, audio events, transcripts, notes -> skim/index.json
   describe    fill each kept shot's "looks" (ollama | sheets for Claude | --import JSON)
-  emotion     tone per line: CPU prosody, optional voice/face models, Claude worksheet; flags sarcasm/deadpan
+  emotion     tone per line: voice features (openSMILE/Parselmouth), optional models, Claude worksheet; flags sarcasm/deadpan
+  learn       train your personal voice-tone model from the lines you and Claude have labelled
   search      keyword search over the index
   storyboard  render skim/storyboard.html from skim/options.json
   cut         ffmpeg rough cut of one option -> skim/out/<id>-rough.mp4
@@ -839,6 +840,7 @@ def cmd_emotion(args):
             die(f"{args.import_file}: expected {{segment_key: {{words, face, voice?}}}}")
         shots = shot_by_id(idx)
         n = 0
+        labelled = []
         for key, d in data.items():
             if key in shots and isinstance(d, dict) and d.get("face"):
                 shots[key][1]["face"] = {"label": str(d["face"]).lower(), "by": "claude"}
@@ -847,15 +849,17 @@ def cmd_emotion(args):
             if key not in by_key or not isinstance(d, dict):
                 continue
             c, g = by_key[key]
-            for k in ("words", "voice", "face"):
+            for k in ("words", "voice", "face", "tone"):
                 if d.get(k):
                     g.setdefault("reading", {})[k] = {"label": str(d[k]).lower(), "by": "claude"}
+            labelled.append(key)
             if d.get("note"):
                 g.setdefault("reading", {})["note"] = str(d["note"])[:160]
             n += 1
         idx = _fuse_all(idx)
         write_json(proj.p("index.json"), idx)
-        print(f"imported {n} readings")
+        learned = record_labels(proj, idx, labelled, args.speaker)
+        print(f"imported {n} readings; {learned} tone labels added to the '{args.speaker}' voice training set")
         return
 
     np, cv2 = try_import("numpy"), try_import("cv2")
@@ -874,6 +878,8 @@ def cmd_emotion(args):
         src = os.path.join(proj.root, c["file"])
         pcm = segment_pcm(src, g["start"], g["end"])
         g["prosody"] = prosody(pcm, g["text"], g["end"] - g["start"], np)
+        prev = [x for x in c.get("transcript", []) if x["end"] <= g["start"]]
+        g["voice"] = voice_features(pcm, g["text"], g["end"] - g["start"], (g["start"] - prev[-1]["end"]) if prev else None, np)
         g["laugh"] = bool(LAUGH_RE.search(g["text"]))
         if backend == "models" and have["voice"] and pcm:
             wav = os.path.join(tmp, "seg.wav")
@@ -895,6 +901,23 @@ def cmd_emotion(args):
                 except Exception as e:
                     log(f"{s['id']}: face model failed: {e}")
     shutil.rmtree(tmp, ignore_errors=True)
+    if np:
+        base = _baseline(idx, np)
+        model = read_json(_model_path(args.speaker))
+        for c in idx["clips"]:
+            for g in c.get("transcript", []):
+                if g.get("voice"):
+                    g["voice"]["summary"] = voice_summary(g["voice"], base)
+                    pred = personal_predict(model, g["voice"], np)
+                    if not pred or pred["score"] < 0.5:
+                        continue
+                    r = g.setdefault("reading", {})
+                    by = str((r.get("voice") or {}).get("by", ""))
+                    # Never overwrite a label you or Claude gave. Replace the generic model only once yours is proven.
+                    if not by or by.startswith("personal") or (by == "emotion2vec" and (model.get("cv_accuracy") or 0) >= 0.6):
+                        r["voice"] = pred
+        if model:
+            log(f"personal voice model '{args.speaker}' used ({model['n']} lines, cv accuracy {model['cv_accuracy']})")
     idx = _fuse_all(idx)
     write_json(proj.p("index.json"), idx)
     proj.progress("emotion", len(segs), len(segs), "done")
@@ -907,13 +930,15 @@ def cmd_emotion(args):
             if args.redo or "words" not in r:
                 shot = next((s for s in c["shots"] if s["in"] <= g["start"] < s["out"]), None)
                 todo.append({"key": seg_key(c, g), "text": g["text"], "start": g["start"], "end": g["end"],
-                             "prosody": g.get("prosody"), "voice_model": r.get("voice"), "shot": shot["id"] if shot else None,
+                             "delivery": (g.get("voice") or {}).get("summary") or (g.get("prosody") or {}).get("style"),
+                             "voice_model": r.get("voice"), "shot": shot["id"] if shot else None,
                              "face_needed": bool(shot and shot["stills"] and not shot.get("face"))})
     write_json(proj.p("emotion_todo.json"), {"segments": todo})
     print(f"prosody for {len(segs)} segments; models: voice={'on' if backend == 'models' and have['voice'] else 'off'}, "
           f"face={'on' if backend == 'models' and have['face'] else 'off'}; {len(todo)} segments left for Claude -> skim/emotion_todo.json")
     if todo:
-        print("Fill {key: {words, face?, voice?, note?}} (and {shot_id: {face}} for faces) and run: moonroom-skim emotion --import <file>")
+        print("Fill {key: {words, tone, face?, voice?, note?}} (and {shot_id: {face}} for faces) and run: moonroom-skim emotion --import <file>")
+        print("`tone` is your overall call for how the line is delivered; it is what the personal voice model learns from.")
 
 
 def _wav_header(n, rate=16000):
@@ -936,6 +961,243 @@ def _fuse_all(idx):
     for _, s in all_shots(idx):
         s["score"] = score(s)
     return idx
+
+# ---------- voice features and the personal voice model ----------
+# Claude can't hear, but it can read measurements. openSMILE (eGeMAPS, 88 standard voice features) and Parselmouth (Praat)
+# turn each line into numbers, and a short readable summary relative to the speaker's own baseline goes in the worksheet.
+# Every labelled line becomes a training example in ~/.moonroom/voice_labels.jsonl; `learn` fits a small per-speaker model.
+
+CONTOUR_KEYS = ["pitch_st", "pitch_range_st", "pitch_change_st", "end_slope_st", "loud_db", "loud_range_db",
+                "wps", "pause_before", "pause_inside", "voiced_frac"]
+
+
+def moonroom_home():
+    return os.environ.get("MOONROOM_HOME") or os.path.join(os.path.expanduser("~"), ".moonroom")
+
+
+def _smile(_cache={}):
+    if "s" not in _cache:
+        osm = try_import("opensmile")
+        _cache["s"] = osm.Smile(feature_set=osm.FeatureSet.eGeMAPSv02, feature_level=osm.FeatureLevel.Functionals) if osm else None
+    return _cache["s"]
+
+
+def voice_features(pcm, text, dur, pause_before, np, rate=16000):
+    """-> {"contour": {...}, "egemaps": {...} | None}. Contour uses Parselmouth if installed, else the built-in pitch tracker."""
+    if not np or len(pcm) < rate // 5 * 2:
+        return None
+    x = np.frombuffer(pcm, dtype=np.int16).astype(np.float64) / 32768.0
+    pm = try_import("parselmouth")
+    hop = 0.01
+    if pm:
+        snd = pm.Sound(x, rate)
+        f0 = snd.to_pitch(time_step=hop, pitch_floor=70, pitch_ceiling=500).selected_array["frequency"]
+        inten = snd.to_intensity(time_step=hop).values[0]
+    else:
+        win = rate // 25
+        frames = np.lib.stride_tricks.sliding_window_view(x, win)[:: rate // 100]
+        inten = 20 * np.log10(np.sqrt((frames ** 2).mean(axis=1) + 1e-12)) + 94
+        f0 = np.zeros(len(frames))
+        lo, hi = rate // 500, rate // 70
+        for i, fr in enumerate(frames):
+            fr = fr - fr.mean()
+            ac = np.correlate(fr, fr, mode="full")[win - 1:]
+            if ac[0] > 0:
+                k = int(np.argmax(ac[lo:hi]))
+                if ac[lo + k] / ac[0] > 0.45:
+                    f0[i] = rate / (lo + k)
+    voiced = f0 > 0
+    c = {k: None for k in CONTOUR_KEYS}
+    c["wps"] = round(len(re.findall(r"\w+", text)) / dur, 2) if dur > 0 else None
+    c["pause_before"] = round(pause_before, 2) if pause_before is not None else None
+    c["voiced_frac"] = round(float(voiced.mean()), 2) if len(f0) else None
+    if voiced.sum() >= 8:
+        st = 12 * np.log2(f0[voiced] / 27.5)
+        c["pitch_st"] = round(float(np.median(st)), 2)
+        c["pitch_range_st"] = round(float(np.percentile(st, 90) - np.percentile(st, 10)), 2)
+        third = max(1, len(st) // 3)
+        c["pitch_change_st"] = round(float(np.median(st[-third:]) - np.median(st[:third])), 2)
+        tail = st[-max(4, len(st) // 5):]
+        c["end_slope_st"] = round(float(np.polyfit(np.arange(len(tail)) * hop, tail, 1)[0]), 2) if len(tail) >= 4 else None
+    if len(inten):
+        loud = inten[inten > inten.max() - 30]
+        c["loud_db"] = round(float(np.median(loud)), 1)
+        c["loud_range_db"] = round(float(np.percentile(loud, 90) - np.percentile(loud, 10)), 1) if len(loud) > 5 else None
+        quiet = inten < inten.max() - 25
+        longest = run_ = 0
+        started = False
+        for q in quiet:  # longest silence after speech starts and before it ends
+            if not q:
+                started = True
+                longest = max(longest, run_)
+                run_ = 0
+            elif started:
+                run_ += 1
+        c["pause_inside"] = round(longest * hop, 2)
+    eg = None
+    sm = _smile()
+    if sm:
+        try:
+            df = sm.process_signal(x.astype(np.float32), rate)
+            eg = {k: round(float(v), 4) for k, v in df.iloc[0].items()}
+        except Exception as e:
+            log(f"openSMILE failed: {e}")
+    return {"contour": c, "egemaps": eg}
+
+
+def _baseline(idx, np):
+    vals = {k: [] for k in CONTOUR_KEYS + ["jitter", "shimmer", "hnr", "hammarberg"]}
+    for c in idx["clips"]:
+        for g in c.get("transcript", []):
+            vf = g.get("voice") or {}
+            for k, v in (vf.get("contour") or {}).items():
+                if v is not None and k in vals:
+                    vals[k].append(v)
+            for k, src in (("jitter", "jitterLocal_sma3nz_amean"), ("shimmer", "shimmerLocaldB_sma3nz_amean"),
+                           ("hnr", "HNRdBACF_sma3nz_amean"), ("hammarberg", "hammarbergIndexV_sma3nz_amean")):
+                v = (vf.get("egemaps") or {}).get(src)
+                if v is not None:
+                    vals[k].append(v)
+    return {k: (float(np.median(v)), float(np.std(v)) or 1.0) for k, v in vals.items() if len(v) >= 3}
+
+
+def voice_summary(vf, base):
+    """Plain words for what the numbers say, relative to this project's usual delivery."""
+    if not vf:
+        return ""
+    c, eg = vf.get("contour") or {}, vf.get("egemaps") or {}
+    out = []
+
+    def rel(key, value, hi_word, lo_word, z=1.0):
+        if value is None or key not in base:
+            return
+        m, sd = base[key]
+        if value > m + z * sd:
+            out.append(hi_word)
+        elif value < m - z * sd:
+            out.append(lo_word)
+
+    if c.get("pitch_change_st") is not None and abs(c["pitch_change_st"]) >= 2:
+        out.append(f"pitch {'rises' if c['pitch_change_st'] > 0 else 'falls'} {abs(c['pitch_change_st']):.1f} st across the line")
+    if c.get("end_slope_st") is not None and abs(c["end_slope_st"]) >= 6:
+        out.append("ends on an upturn (question/tease)" if c["end_slope_st"] > 0 else "ends dropping hard (final/dismissive)")
+    rel("pitch_st", c.get("pitch_st"), "pitched higher than usual", "pitched lower than usual")
+    rel("pitch_range_st", c.get("pitch_range_st"), "very melodic", "monotone")
+    rel("loud_db", c.get("loud_db"), "louder than usual", "quieter than usual")
+    rel("wps", c.get("wps"), "fast", "slow/drawn out")
+    if c.get("pause_before") is not None and c["pause_before"] >= 0.8:
+        out.append(f"{c['pause_before']:.1f} s pause before")
+    if c.get("pause_inside") is not None and c["pause_inside"] >= 0.5:
+        out.append(f"{c['pause_inside']:.1f} s pause inside")
+    rel("jitter", eg.get("jitterLocal_sma3nz_amean"), "shaky voice", "steady voice", 1.5)
+    rel("hnr", eg.get("HNRdBACF_sma3nz_amean"), "clear voice", "breathy/rough voice", 1.5)
+    rel("hammarberg", eg.get("hammarbergIndexV_sma3nz_amean"), "soft/relaxed", "tense/strained", 1.5)
+    return "; ".join(out) or "ordinary delivery for this speaker"
+
+
+def feature_vector(vf, names):
+    eg, c = (vf or {}).get("egemaps") or {}, (vf or {}).get("contour") or {}
+    row = []
+    for n in names:
+        v = eg.get(n) if n in eg else c.get(n)
+        row.append(float(v) if v is not None else float("nan"))
+    return row
+
+
+def record_labels(proj, idx, keys, speaker):
+    """Append labelled lines (features + tone) to the personal training set. Re-labelling a line replaces it at learn time."""
+    path = os.path.join(moonroom_home(), "voice_labels.jsonl")
+    os.makedirs(os.path.dirname(path), exist_ok=True, mode=0o700)
+    by_key = {seg_key(c, g): g for c in idx["clips"] for g in c.get("transcript", [])}
+    n = 0
+    with open(path, "a") as f:
+        os.chmod(path, 0o600)
+        for k in keys:
+            g = by_key.get(k)
+            tone = ((g or {}).get("reading") or {}).get("tone")
+            if not g or not tone or not g.get("voice"):
+                continue
+            f.write(json.dumps({"ts": time.time(), "project": proj.root, "key": k, "speaker": speaker, "tone": tone["label"],
+                                "contour": g["voice"].get("contour"), "egemaps": g["voice"].get("egemaps")}) + "\n")
+            n += 1
+    return n
+
+
+def _model_path(speaker):
+    return os.path.join(moonroom_home(), "voice-models", re.sub(r"[^\w-]+", "_", speaker) + ".json")
+
+
+def cmd_learn(args):
+    np, sk = try_import("numpy"), try_import("sklearn")
+    if not np or not sk:
+        die("learn needs numpy and scikit-learn (pip install scikit-learn)")
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.model_selection import cross_val_score, StratifiedKFold
+    path = os.path.join(moonroom_home(), "voice_labels.jsonl")
+    rows = {}
+    try:
+        with open(path) as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if r.get("speaker") == args.speaker:
+                    rows[(r["project"], r["key"])] = r  # latest label wins
+    except OSError:
+        pass
+    rows = list(rows.values())
+    counts = {}
+    for r in rows:
+        counts[r["tone"]] = counts.get(r["tone"], 0) + 1
+    keep = {t for t, n in counts.items() if n >= args.min_per_class}
+    rows = [r for r in rows if r["tone"] in keep]
+    if len(keep) < 2 or len(rows) < args.min_total:
+        die(f"not enough labelled lines for '{args.speaker}' yet: {len(rows)} usable, tones {counts} "
+            f"(need >= {args.min_total} lines and >= 2 tones with >= {args.min_per_class} each). Keep labelling via `emotion --import`.")
+    use_eg = all(r.get("egemaps") for r in rows)
+    names = sorted(rows[0]["egemaps"]) if use_eg else []
+    names += CONTOUR_KEYS
+    X = np.array([feature_vector({"egemaps": r.get("egemaps"), "contour": r.get("contour")}, names) for r in rows])
+    y = np.array([r["tone"] for r in rows])
+    mean = np.nanmean(X, axis=0)
+    mean = np.where(np.isnan(mean), 0.0, mean)
+    X = np.where(np.isnan(X), mean, X)
+    sd = X.std(axis=0)
+    sd[sd == 0] = 1.0
+    Xs = (X - mean) / sd
+    clf = LogisticRegression(max_iter=2000, C=0.5, class_weight="balanced")
+    folds = min(5, min(np.unique(y, return_counts=True)[1]))
+    acc = float(np.mean(cross_val_score(clf, Xs, y, cv=StratifiedKFold(folds, shuffle=True, random_state=0)))) if folds >= 2 else None
+    clf.fit(Xs, y)
+    model = {"speaker": args.speaker, "trained": datetime.now(timezone.utc).isoformat(), "n": len(rows), "classes": clf.classes_.tolist(),
+             "features": names, "mean": mean.tolist(), "sd": sd.tolist(), "coef": clf.coef_.tolist(), "intercept": clf.intercept_.tolist(),
+             "cv_accuracy": round(acc, 3) if acc is not None else None, "chance": round(1 / len(keep), 3)}
+    write_json(_model_path(args.speaker), model)
+    print(f"voice model for '{args.speaker}': {len(rows)} lines, tones {sorted(keep)}, "
+          f"cross-validated accuracy {model['cv_accuracy']} (chance {model['chance']}) -> {_model_path(args.speaker)}")
+
+
+def personal_predict(model, vf, np):
+    """Stored as plain numbers (no pickle), so loading a model can never run code."""
+    if not model or not vf:
+        return None
+    if any("_sma3" in n for n in model["features"]) and not vf.get("egemaps"):
+        return None
+    x = np.array(feature_vector(vf, model["features"]))
+    mean, sd = np.array(model["mean"]), np.array(model["sd"])
+    x = np.where(np.isnan(x), mean, x)
+    z = (x - mean) / sd
+    coef, b = np.array(model["coef"]), np.array(model["intercept"])
+    if len(model["classes"]) == 2:
+        p1 = 1 / (1 + np.exp(-(coef[0] @ z + b[0])))
+        probs = np.array([1 - p1, p1])
+    else:
+        s = coef @ z + b
+        probs = np.exp(s - s.max())
+        probs /= probs.sum()
+    k = int(np.argmax(probs))
+    return {"label": model["classes"][k], "score": round(float(probs[k]), 3), "by": f"personal:{model['speaker']}"}
 
 # ---------- search ----------
 
@@ -1252,6 +1514,11 @@ def main(argv=None):
     s.add_argument("--backend", choices=["auto", "models", "claude"], default="auto")
     s.add_argument("--import", dest="import_file")
     s.add_argument("--redo", action="store_true")
+    s.add_argument("--speaker", default="me", help="whose voice model to use / train (default: me)")
+    s = sub.add_parser("learn")
+    s.add_argument("--speaker", default="me")
+    s.add_argument("--min-total", type=int, default=30)
+    s.add_argument("--min-per-class", type=int, default=5)
     sub.add_parser("storyboard")
     for name in ("cut", "hyperframes"):
         s = sub.add_parser(name)
@@ -1263,7 +1530,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         {"init": cmd_init, "scan": cmd_scan, "describe": cmd_describe, "search": cmd_search, "storyboard": cmd_storyboard,
-         "cut": cmd_cut, "hyperframes": cmd_hyperframes, "status": cmd_status, "emotion": cmd_emotion}[args.cmd](args)
+         "cut": cmd_cut, "hyperframes": cmd_hyperframes, "status": cmd_status, "emotion": cmd_emotion, "learn": cmd_learn}[args.cmd](args)
     except RuntimeError as e:
         die(str(e))
 

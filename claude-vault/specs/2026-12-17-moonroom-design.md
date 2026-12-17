@@ -46,6 +46,11 @@ moonroom is the second plugin in this repo. cutroom stays the friend's calm, Res
   - fusion that flags mismatches as `possible-sarcasm` and flat delivery as `deadpan`;
   - tags rolled up to shots and searchable.
   - Works Claude-only; the models are a bonus.
+- Voice features and `learn` (added the same day):
+  - openSMILE eGeMAPS (88 features) and Parselmouth contours per line, summarised in words relative to the speaker's baseline for Claude;
+  - every `tone` label goes into a private training set;
+  - `learn` fits a per-speaker logistic regression, stored as plain JSON numbers and reported against chance;
+  - `emotion` then uses it for voice. Precedence: your or Claude's label > personal model > generic model (the personal model only overrides the generic one once accuracy ≥ 0.6).
 - `/skim` drives scan → describe → emotion → story pass (Claude writes `options.json`) → storyboard → waits → export.
 - Tests: end-to-end on generated footage, plus a fake Ollama server.
 

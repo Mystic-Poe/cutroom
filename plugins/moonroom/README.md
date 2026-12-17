@@ -22,7 +22,8 @@ Requirements:
 - Optional, in a venv (point `MOONROOM_PYTHON` at its python):
   - `pip install opencv-python-headless numpy`: quality scores and contact sheets;
   - `pip install faster-whisper`: transcripts when there's no `.srt`/`.json` sidecar;
-  - `pip install funasr hsemotion`: voice and face emotion models (optional; Claude covers both otherwise).
+  - `pip install funasr hsemotion`: voice and face emotion models (optional; Claude covers both otherwise);
+  - `pip install opensmile praat-parselmouth scikit-learn`: voice measurements for Claude, and the personal voice model.
 - Optional: Ollama with a vision model for shot descriptions on your GPU. Set it in `skim/config.json`; on an 8GB card use `qwen2.5vl:3b` (fast) or `moondream`. The default `qwen2.5vl:7b` is a tight fit.
 
 ## Use
@@ -34,6 +35,7 @@ Requirements:
 | `/skim again "slower, more b-roll"` | new options from the same index |
 | `/skim search golden light` | find shots |
 | `/skim export A 9:16` | rough cut + HyperFrames for option A |
+| `moonroom-skim learn` | train your personal voice-tone model from labelled lines |
 | `/what-happened [symptom]` | replay of tool calls from the activity log |
 
 Or drive it directly: `moonroom-skim -C <folder> scan|describe|search|storyboard|cut|hyperframes|status`.
@@ -60,6 +62,18 @@ Three readings per line:
 - **Voice:** emotion2vec+ if installed (`pip install funasr`). Without it, CPU prosody stands in: pitch and loudness swing give flat, normal or animated delivery.
 
 Agreeing readings make a solid tag. A positive reading against a negative one, or positive words in a flat delivery, gets flagged `possible-sarcasm`. Flat delivery with nothing else gets `deadpan`. Treat these as hints. Emotion models do much better on acted lab audio than on real footage, so the cross-check matters more than any single label.
+
+**Voice features (Claude can't hear, but it can read).**
+- [openSMILE](https://audeering.github.io/opensmile-python/) eGeMAPS gives 88 standard voice measurements per line, and Parselmouth (Praat) gives the pitch contour and pauses.
+- Each line gets a `delivery` summary relative to the speaker's usual voice, e.g. "pitch falls 4.1 st across the line; 1.2 s pause before; slow/drawn out; tense/strained". Claude labels from that.
+- Install: `pip install opensmile praat-parselmouth`. Without them, a built-in pitch and pause tracker stands in.
+
+**Your personal voice model.**
+- Every line labelled with a `tone` is appended to `~/.moonroom/voice_labels.jsonl` (private, mode 0600) with its measurements.
+- `moonroom-skim learn` fits a small classifier per speaker and reports its cross-validated accuracy against chance. It needs about 30 lines and 2+ tones with 5 each; `pip install scikit-learn`.
+- The model is saved as plain numbers (`~/.moonroom/voice-models/me.json`), not a pickle, so loading it can't run code.
+- From then on, `emotion` uses it for the voice reading. It never overwrites a label you or Claude gave, and it only replaces the generic emotion2vec reading once its accuracy reaches 0.6.
+- It learns *your* sarcasm, not an actor's. Same loop as the crow project: measure the sound, attach what was happening, let it build up.
 
 So it all works with Claude alone, and the models are a bonus on machines that can run them. emotion2vec+ base and HSEmotion both fit easily on an 8GB card.
 
