@@ -1,0 +1,65 @@
+# moonroom
+
+The skim and storyboard engine behind Gabriel Moon content. It's cutroom's sibling for the PC (Linux / Omarchy), with no Resolve and no beginner layer.
+
+Point it at a project folder of footage, audio and notes. It gives back:
+
+1. **`skim/index.json`**: every shot with in/out, stills, quality, what's said, audio events (silence, loudness spikes, laughter), your notes, and a one-line description of what it looks like.
+2. **`skim/storyboard.html`**: 2–3 edit options side by side, each beat with a still, the line, its b-roll and a reason.
+3. **Exports for the option you pick:**
+   - a rough MP4 (`skim/out/`), conformed to one frame rate;
+   - a HyperFrames composition (`skim/hyperframes/<id>/index.html`) to finish, preview and render.
+
+## Install
+
+```
+/plugin marketplace add Mystic-Poe/cutroom
+/plugin install moonroom@cutroom --scope user
+```
+
+Requirements:
+- `ffmpeg`, `python3` (3.11+), `node` 22+.
+- Optional, in a venv (point `MOONROOM_PYTHON` at its python):
+  - `pip install opencv-python-headless numpy`: quality scores and contact sheets;
+  - `pip install faster-whisper`: transcripts when there's no `.srt`/`.json` sidecar.
+- Optional: Ollama with a vision model (default `qwen2.5vl:7b`; set it in `skim/config.json`) for shot descriptions on your GPU.
+
+## Use
+
+| | |
+|---|---|
+| `/skim` | whole flow in the current folder: scan → describe → story pass → storyboard, then waits for your pick |
+| `/skim ~/Videos/crows "60s vertical, funny first"` | another folder, with a brief |
+| `/skim again "slower, more b-roll"` | new options from the same index |
+| `/skim search golden light` | find shots |
+| `/skim export A 9:16` | rough cut + HyperFrames for option A |
+| `/what-happened [symptom]` | replay of tool calls from the activity log |
+
+Or drive it directly: `moonroom-skim -C <folder> scan|describe|search|storyboard|cut|hyperframes|status`.
+
+## Project folder
+
+```
+<project>/
+  raw/  clips/  (or media at the top level)   read-only
+  notes/*.md                                  "talk.mp4 @ 1:23 good bit" or "14:32 crow landed" (matched by recording time)
+  skim/                                       everything moonroom writes
+    config.json  index.json  options.json  storyboard.html
+    stills/  sheets/  out/  hyperframes/
+```
+
+Transcript sidecars (`talk.srt`, `talk.json` with `segments`) next to a clip or in `skim/transcripts/` are used before Whisper.
+
+## Vision backends
+- **ollama** (default): local VLM on your GPU. Each kept shot's middle still goes to `POST /api/generate`; nothing leaves the machine.
+- **sheets**: tiles 12 labelled stills per image for Claude to read, for when Ollama is down or you're on a weaker machine. `describe --import` takes the results.
+
+## Guarantees
+- Source media is only read. Every output is a new file under `skim/`, and `cut`/`hyperframes` refuse to overwrite.
+- No network, except the local Ollama URL you configure.
+- Activity log in `~/.moonroom/activity.jsonl`, kept 30 days, secrets stripped, mode 0600.
+
+## Tests
+`npm test` runs the node log tests plus the end-to-end Python tests. The Python tests generate footage with ffmpeg, so they need it installed. They include a fake Ollama server.
+
+Roadmap: [`claude-vault/specs/2026-12-17-moonroom-design.md`](../../claude-vault/specs/2026-12-17-moonroom-design.md).

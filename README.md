@@ -153,4 +153,8 @@ Your previous settings are in `~/.claude/settings.json.cutroom-backup-*` if you 
   - `claude plugin validate .`.
 - Specs and plans: `claude-vault/`.
 
+## Other plugins in this repo
+
+- **moonroom** (`plugins/moonroom/`): the PC/Linux content-engine version, skim → storyboard → rough cut + HyperFrames. Install with `/plugin install moonroom@cutroom`. cutroom itself is unchanged.
+
 MIT licence.

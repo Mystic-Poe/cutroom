@@ -1,0 +1,218 @@
+"""End-to-end tests for skim on generated footage. Needs ffmpeg; opencv is optional."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SKIM = os.path.join(HERE, "..", "skim", "skim.py")
+HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+def ff(*args):
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args], check=True)
+
+
+def skim(proj, *args):
+    r = subprocess.run([sys.executable, "-P", SKIM, "-C", proj, *args], capture_output=True, text=True)
+    return r.returncode, r.stdout, r.stderr
+
+
+@unittest.skipUnless(HAS_FFMPEG, "ffmpeg not installed")
+class SkimEndToEnd(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.proj = tempfile.mkdtemp(prefix="moonroom-")
+        raw = os.path.join(cls.proj, "raw")
+        os.makedirs(raw)
+        os.makedirs(os.path.join(cls.proj, "notes"))
+        # three 3 s scenes: pattern / flat card / fractal, with tone, silence, tone
+        ff("-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=3", "-f", "lavfi", "-i", "color=c=0x222222:s=640x360:r=30:d=3",
+           "-f", "lavfi", "-i", "mandelbrot=s=640x360:r=30", "-f", "lavfi", "-i", "sine=f=440:d=3",
+           "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-f", "lavfi", "-i", "sine=f=660:d=3",
+           "-filter_complex", "[2:v]trim=0:3,setpts=PTS-STARTPTS[m];[0:v][1:v][m]concat=n=3:v=1:a=0[v];"
+           "[4:a]atrim=0:3[s];[3:a][s][5:a]concat=n=3:v=0:a=1[a]",
+           "-map", "[v]", "-map", "[a]", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac",
+           "-metadata", "creation_time=2026-12-17T20:00:00Z", os.path.join(raw, "talk.mp4"))
+        ff("-f", "lavfi", "-i", "testsrc=s=640x360:r=30:d=4", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+           os.path.join(raw, "broll.mp4"))
+        with open(os.path.join(raw, "talk.srt"), "w") as f:
+            f.write("1\n00:00:00,300 --> 00:00:02,500\nThis is where it clicked.\n\n2\n00:00:06,200 --> 00:00:08,500\n(laughs) the crow took it\n")
+        with open(os.path.join(cls.proj, "notes", "2026-12-17 shoot.md"), "w") as f:
+            f.write("- talk.mp4 @ 0:07 use this for the open\n- broll.mp4 @ 0:01 nice texture\n- talk.mp4 @ 9:00 way past the end\n")
+        code, out, err = skim(cls.proj, "scan")
+        assert code == 0, err
+        with open(os.path.join(cls.proj, "skim", "index.json")) as f:
+            cls.idx = json.load(f)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.proj, ignore_errors=True)
+
+    def shots(self, clip):
+        return next(c for c in self.idx["clips"] if c["id"] == clip)["shots"]
+
+    def test_scene_cuts_split_shots(self):
+        spans = [(s["in"], s["out"]) for s in self.shots("talk")]
+        self.assertEqual(len(spans), 3, spans)
+        self.assertAlmostEqual(spans[1][0], 3.0, delta=0.15)
+        self.assertAlmostEqual(spans[2][0], 6.0, delta=0.15)
+
+    def test_transcript_laughter_and_silence(self):
+        s3 = self.shots("talk")[2]
+        self.assertIn("crow", s3["said"])
+        self.assertIn("laughter", s3["audio"])
+        self.assertIn("funny", s3["kind"])
+        self.assertIn("silence", self.shots("talk")[1]["audio"])
+
+    def test_notes_land_on_the_right_shot(self):
+        self.assertIn("use this for the open", self.shots("talk")[2]["notes"])
+        self.assertIn("nice texture", self.shots("broll")[0]["notes"])
+        # a note past the end goes to the nearest shot, never lost
+        self.assertIn("way past the end", self.shots("talk")[-1]["notes"])
+
+    def test_source_media_untouched_and_outputs_under_skim(self):
+        self.assertEqual(sorted(os.listdir(os.path.join(self.proj, "raw"))), ["broll.mp4", "talk.mp4", "talk.srt"])
+        for c in self.idx["clips"]:
+            for s in c["shots"]:
+                for st in s["stills"]:
+                    self.assertTrue(st.startswith("skim/"), st)
+
+    def test_quality_filter_drops_flat_card(self):
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            self.skipTest("opencv not installed")
+        flat = self.shots("talk")[1]
+        self.assertFalse(flat["quality"]["keep"])
+        self.assertIn("soft", flat["quality"]["why_not"])
+
+    def test_search(self):
+        code, out, _ = skim(self.proj, "search", "crow open", "--json", "--all")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)[0]["shot"], "talk_s003")
+
+    def test_import_descriptions(self):
+        p = os.path.join(self.proj, "desc.json")
+        with open(p, "w") as f:
+            json.dump({"broll_s001": {"looks": "test card, static", "kind": ["b-roll"]}, "bogus": {"looks": "x"}}, f)
+        code, out, _ = skim(self.proj, "describe", "--import", p)
+        self.assertEqual(code, 0)
+        self.assertIn("imported 1", out)
+
+    def test_options_storyboard_cut_hyperframes(self):
+        with open(os.path.join(self.proj, "skim", "options.json"), "w") as f:
+            json.dump({"options": [
+                {"id": "A", "title": "Cold open", "beats": [
+                    {"shot": "talk_s003", "why": "laugh first", "text": "it took it"},
+                    {"shot": "talk_s001", "why": "payoff", "broll": [{"shot": "broll_s001", "at": 0.5, "dur": 1.5}]}]},
+                {"id": "B", "title": "Vertical", "format": "9:16", "beats": [{"clip": "talk", "in": 6.0, "out": 8.0}]}]}, f)
+        code, out, err = skim(self.proj, "storyboard")
+        self.assertEqual(code, 0, err)
+        page = open(os.path.join(self.proj, "skim", "storyboard.html")).read()
+        self.assertIn("Cold open", page)
+        self.assertIn("laugh first", page)
+
+        code, out, err = skim(self.proj, "cut", "A")
+        self.assertEqual(code, 0, err)
+        mp4 = os.path.join(self.proj, "skim", "out", "A-16x9-rough.mp4")
+        info = json.loads(subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", mp4],
+                                         capture_output=True, text=True).stdout)
+        self.assertAlmostEqual(float(info["format"]["duration"]), 6.0, delta=0.2)
+        self.assertEqual({s["codec_type"] for s in info["streams"]}, {"video", "audio"})
+        # never overwritten
+        code, _, err = skim(self.proj, "cut", "A")
+        self.assertNotEqual(code, 0)
+        self.assertIn("never overwritten", err)
+
+        code, _, err = skim(self.proj, "cut", "B")
+        self.assertEqual(code, 0, err)
+        v = json.loads(subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-print_format", "json", "-show_streams",
+                                       os.path.join(self.proj, "skim", "out", "B-9x16-rough.mp4")], capture_output=True, text=True).stdout)
+        self.assertEqual((v["streams"][0]["width"], v["streams"][0]["height"]), (1080, 1920))
+
+        code, _, err = skim(self.proj, "hyperframes", "A")
+        self.assertEqual(code, 0, err)
+        comp = open(os.path.join(self.proj, "skim", "hyperframes", "A-16x9", "index.html")).read()
+        self.assertIn('data-composition-id="a-cold-open"', comp)
+        self.assertIn('data-media-start="6.000"', comp)
+        self.assertIn('data-track-index="1"', comp)
+        self.assertIn('class="clip caption"', comp)
+        self.assertTrue(os.path.islink(os.path.join(self.proj, "skim", "hyperframes", "A-16x9", "assets", "talk.mp4")))
+        code, _, _ = skim(self.proj, "hyperframes", "A")
+        self.assertNotEqual(code, 0)
+
+    def test_bad_options_are_reported(self):
+        d = tempfile.mkdtemp()
+        try:
+            shutil.copytree(os.path.join(self.proj, "skim"), os.path.join(d, "skim"), symlinks=True)
+            with open(os.path.join(d, "skim", "options.json"), "w") as f:
+                json.dump({"options": [{"id": "X", "beats": [{"shot": "nope"}, {"why": "no source"}]}]}, f)
+            code, _, err = skim(d, "storyboard")
+            self.assertNotEqual(code, 0)
+            self.assertIn("unknown shot nope", err)
+            self.assertIn("needs a shot id", err)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_ollama_backend_with_fake_server(self):
+        import http.server
+        import threading
+        seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"models":[]}')
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append(body)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"response": json.dumps({"looks": "wide test shot", "kind": ["b-roll"]})}).encode())
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        d = tempfile.mkdtemp()
+        try:
+            shutil.copytree(os.path.join(self.proj, "skim"), os.path.join(d, "skim"), symlinks=True)
+            for sub in ("raw",):
+                os.symlink(os.path.join(self.proj, sub), os.path.join(d, sub))
+            with open(os.path.join(d, "skim", "config.json"), "w") as f:
+                json.dump({"vision": {"backend": "ollama", "ollama_url": f"http://127.0.0.1:{srv.server_port}", "model": "fake-vl"}}, f)
+            code, out, err = skim(d, "describe", "--redo")
+            self.assertEqual(code, 0, err)
+            self.assertTrue(seen and seen[0]["model"] == "fake-vl" and seen[0]["images"])
+            idx = json.load(open(os.path.join(d, "skim", "index.json")))
+            looked = [s for c in idx["clips"] for s in c["shots"] if s.get("looks") == "wide test shot"]
+            self.assertEqual(len(looked), len(seen))
+        finally:
+            srv.shutdown()
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class Pure(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, os.path.dirname(SKIM))
+        import skim as mod
+        self.m = mod
+
+    def test_make_shots_folds_short_and_splits_long(self):
+        self.assertEqual(self.m.make_shots([0.4, 5.0], 10.0, 1.0, 12.0), [(0.0, 5.0), (5.0, 10.0)])
+        self.assertEqual(len(self.m.make_shots([], 30.0, 1.0, 12.0)), 3)
+
+    def test_srt_parse(self):
+        segs = self.m.parse_srt_like("1\n00:01:02,500 --> 00:01:04,000\nhi there\n")
+        self.assertEqual(segs, [{"start": 62.5, "end": 64.0, "text": "hi there"}])
+
+
+if __name__ == "__main__":
+    unittest.main()

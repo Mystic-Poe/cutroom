@@ -1,0 +1,6 @@
+#!/bin/sh
+# moonroom-skim: see skim/skim.py. MOONROOM_PYTHON picks the interpreter (e.g. a venv with opencv/faster-whisper).
+here=$(dirname "$(readlink -f "$0")")
+py=${MOONROOM_PYTHON:-python3}
+# -P: don't put the current folder on the import path (footage folders are untrusted).
+exec "$py" -P "$here/../skim/skim.py" "$@"

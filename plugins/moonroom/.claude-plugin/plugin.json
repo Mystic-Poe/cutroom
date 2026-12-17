@@ -1,0 +1,9 @@
+{
+  "name": "moonroom",
+  "version": "0.1.0",
+  "description": "Gabriel Moon content engine: skims footage, audio and notes into a shot index, builds storyboard options, and exports rough cuts and HyperFrames compositions. Linux-first.",
+  "author": { "name": "Mystic-Poe" },
+  "homepage": "https://github.com/Mystic-Poe/cutroom/tree/main/plugins/moonroom",
+  "license": "MIT",
+  "keywords": ["video", "skim", "storyboard", "hyperframes", "content-engine"]
+}

@@ -1,0 +1,31 @@
+#!/usr/bin/env node
+'use strict';
+// moonroom-activity [--all] [--hours N] [--limit N] [--failed]
+// Tool calls in this folder (or everywhere with --all), oldest first. Used by /what-happened.
+const path = require('node:path');
+const { forFolder } = require(path.join(__dirname, '..', 'lib', 'activity'));
+
+const argv = process.argv.slice(2);
+const opt = (name, d) => {
+  const i = argv.indexOf(name);
+  return i === -1 ? d : Number(argv[i + 1]);
+};
+const all = argv.includes('--all');
+const failedOnly = argv.includes('--failed');
+const hours = opt('--hours', 24);
+const limit = opt('--limit', 120);
+const cwd = all ? null : process.cwd();
+const since = Date.now() - hours * 3600e3;
+
+let rows = forFolder(cwd, { since });
+if (failedOnly) rows = rows.filter((e) => !e.ok);
+rows = rows.slice(-limit);
+if (!rows.length) {
+  console.log(`no activity ${all ? '' : 'under ' + cwd + ' '}in the last ${hours}h`);
+  process.exit(0);
+}
+for (const e of rows) {
+  const t = new Date(e.ts).toISOString().replace('T', ' ').slice(0, 19);
+  const where = all && e.cwd ? ` [${e.cwd}]` : '';
+  console.log(`${t}  ${e.ok ? 'ok  ' : 'FAIL'}  ${e.tool.padEnd(10)} ${e.summary}${e.error ? `  !! ${e.error}` : ''}${where}`);
+}

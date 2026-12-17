@@ -1,13 +1,21 @@
 {
   "name": "cutroom",
-  "description": "cutroom: a calm, safe Claude Code terminal for video editors.",
-  "owner": { "name": "Mystic-Poe" },
+  "description": "cutroom and moonroom: Claude Code plugins for video work.",
+  "owner": {
+    "name": "Mystic-Poe"
+  },
   "plugins": [
     {
       "name": "cutroom",
       "description": "A calm, safe Claude Code terminal for video editors working in DaVinci Resolve.",
       "version": "0.3.0",
       "source": "./"
+    },
+    {
+      "name": "moonroom",
+      "description": "Gabriel Moon content engine: skim footage into a shot index, storyboard options, rough cuts and HyperFrames compositions. Linux-first, no Resolve.",
+      "version": "0.1.0",
+      "source": "./plugins/moonroom"
     }
   ]
 }
