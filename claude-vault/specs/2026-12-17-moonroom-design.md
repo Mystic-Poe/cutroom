@@ -39,7 +39,14 @@ moonroom is the second plugin in this repo. cutroom stays the friend's calm, Res
   - `storyboard`: HTML in the mystic-tech palette.
   - `cut`: one ffmpeg filtergraph with b-roll overlays, conformed fps, any format preset.
   - `hyperframes`: a composition with track 0 for main beats, 1 for b-roll, 2 for captions; assets symlinked.
-- `/skim` drives scan → describe → story pass (Claude writes `options.json`) → storyboard → waits → export.
+- `emotion` (added the same day):
+  - CPU prosody on each line (pitch and loudness swing → flat / normal / animated, words per second);
+  - optional emotion2vec+ voice and HSEmotion face models;
+  - a Claude worksheet and `--import` for words and faces;
+  - fusion that flags mismatches as `possible-sarcasm` and flat delivery as `deadpan`;
+  - tags rolled up to shots and searchable.
+  - Works Claude-only; the models are a bonus.
+- `/skim` drives scan → describe → emotion → story pass (Claude writes `options.json`) → storyboard → waits → export.
 - Tests: end-to-end on generated footage, plus a fake Ollama server.
 
 ### Phase 2: Capture inbox
@@ -52,6 +59,9 @@ moonroom is the second plugin in this repo. cutroom stays the friend's calm, Res
 - A cross-project index: "every golden-hour alley shot from the last month".
 - CLIP-style embeddings on the GPU for search by mood.
 - Better audio events: a local laughter/applause classifier, music detection.
+- Grading layer: Lab/ΔE2000 stats per shot with `colour-science`, shot-to-shot match flags, skin-tone line check.
+- Stock layer: Pexels/Pixabay search for beats with no own b-roll, ranked by the vision model and the grade, license saved next to each clip.
+- Meme/reaction layer: pose (MediaPipe), expression and line matched against a self-made, owned reaction library. Avoid studio-owned frames in monetized posts.
 - An aesthetic score next to the technical one.
 
 ### Phase 4: Gabriel Moon look

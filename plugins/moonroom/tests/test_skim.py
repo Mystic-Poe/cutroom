@@ -198,6 +198,60 @@ class SkimEndToEnd(unittest.TestCase):
             srv.shutdown()
             shutil.rmtree(d, ignore_errors=True)
 
+    def test_emotion_claude_path_flags_sarcasm(self):
+        d = tempfile.mkdtemp()
+        try:
+            shutil.copytree(os.path.join(self.proj, "skim"), os.path.join(d, "skim"), symlinks=True)
+            os.symlink(os.path.join(self.proj, "raw"), os.path.join(d, "raw"))
+            code, out, err = skim(d, "emotion", "--backend", "claude")
+            self.assertEqual(code, 0, err)
+            todo = json.load(open(os.path.join(d, "skim", "emotion_todo.json")))["segments"]
+            keys = {t["key"] for t in todo}
+            self.assertEqual(keys, {"talk@0.30", "talk@6.20"})
+            with open(os.path.join(d, "e.json"), "w") as f:
+                json.dump({"talk@6.20": {"words": "amused", "voice": "annoyed"}, "talk@0.30": {"words": "angry", "face": "angry"}}, f)
+            code, out, err = skim(d, "emotion", "--import", os.path.join(d, "e.json"))
+            self.assertEqual(code, 0, err)
+            idx = json.load(open(os.path.join(d, "skim", "index.json")))
+            shots = {s["id"]: s for c in idx["clips"] for s in c["shots"]}
+            self.assertIn("possible-sarcasm", shots["talk_s003"]["emotion"]["tags"])
+            self.assertIn("angry", shots["talk_s001"]["kind"])
+            # re-import with a calmer reading: stale emotion kinds go away
+            with open(os.path.join(d, "e2.json"), "w") as f:
+                json.dump({"talk@0.30": {"words": "neutral", "face": "neutral"}}, f)
+            skim(d, "emotion", "--import", os.path.join(d, "e2.json"))
+            idx = json.load(open(os.path.join(d, "skim", "index.json")))
+            s1 = next(s for c in idx["clips"] for s in c["shots"] if s["id"] == "talk_s001")
+            self.assertNotIn("angry", s1["kind"])
+            code, out, _ = skim(d, "search", "sarcasm", "--json", "--all")
+            self.assertEqual(json.loads(out)[0]["shot"], "talk_s003")
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_emotion_models_path_with_fake_voice_model(self):
+        d = tempfile.mkdtemp()
+        fake = tempfile.mkdtemp()
+        try:
+            os.makedirs(os.path.join(fake, "funasr"))
+            with open(os.path.join(fake, "funasr", "__init__.py"), "w") as f:
+                f.write("class AutoModel:\n    def __init__(self, **kw): self.kw = kw\n"
+                        "    def generate(self, path, **kw):\n"
+                        "        import os; assert os.path.getsize(path) > 44\n"
+                        "        return [{'labels': ['生气/angry', '中立/neutral'], 'scores': [0.8, 0.2]}]\n")
+            shutil.copytree(os.path.join(self.proj, "skim"), os.path.join(d, "skim"), symlinks=True)
+            os.symlink(os.path.join(self.proj, "raw"), os.path.join(d, "raw"))
+            r = subprocess.run([sys.executable, "-P", SKIM, "-C", d, "emotion"], capture_output=True, text=True,
+                               env={**os.environ, "PYTHONPATH": fake})
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("voice=on", r.stdout)
+            idx = json.load(open(os.path.join(d, "skim", "index.json")))
+            seg = idx["clips"][[c["id"] for c in idx["clips"]].index("talk")]["transcript"][0]
+            self.assertEqual(seg["reading"]["voice"]["label"], "angry")
+            self.assertIn("angry", seg["emotion"]["tags"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+            shutil.rmtree(fake, ignore_errors=True)
+
 
 class Pure(unittest.TestCase):
     def setUp(self):
@@ -212,6 +266,36 @@ class Pure(unittest.TestCase):
     def test_srt_parse(self):
         segs = self.m.parse_srt_like("1\n00:01:02,500 --> 00:01:04,000\nhi there\n")
         self.assertEqual(segs, [{"start": 62.5, "end": 64.0, "text": "hi there"}])
+
+    def test_fuse_agreement_and_mismatch(self):
+        f = self.m.fuse
+        r = f({"words": "angry", "voice": {"label": "angry"}, "face": "angry"})
+        self.assertEqual(r["confidence"], "high")
+        self.assertEqual(r["flags"], [])
+        r = f({"words": "happy", "voice": {"label": "angry"}})
+        self.assertIn("possible-sarcasm", r["tags"])
+        r = f({"words": "excited", "prosody": {"style": "flat"}})
+        self.assertIn("possible-sarcasm", r["tags"])
+        r = f({"prosody": {"style": "flat"}})
+        self.assertEqual(r["tags"], ["deadpan"])
+        r = f({"words": "excited", "prosody": {"style": "flat"}, "laugh": True})
+        self.assertNotIn("possible-sarcasm", r["tags"])
+
+    @unittest.skipUnless(HAS_FFMPEG, "ffmpeg not installed")
+    def test_prosody_flat_vs_animated(self):
+        np = self.m.try_import("numpy")
+        if not np:
+            self.skipTest("numpy not installed")
+        def pcm(expr):
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", f"aevalsrc='{expr}':s=16000:d=3",
+                                "-ac", "1", "-f", "s16le", "-"], capture_output=True, check=True)
+            return r.stdout
+        flat = self.m.prosody(pcm("0.3*sin(2*PI*180*t)"), "one two three four five six", 3.0, np)
+        lively = self.m.prosody(pcm("0.4*(0.6+0.4*sin(2*PI*1.5*t))*sin(2*PI*(130*t+60*t*t))"), "one two three", 3.0, np)
+        self.assertEqual(flat["style"], "flat")
+        self.assertAlmostEqual(flat["pitch"], 180, delta=10)
+        self.assertEqual(flat["wps"], 2.0)
+        self.assertEqual(lively["style"], "animated")
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ Subcommands:
   init        write skim/config.json with defaults
   scan        shots, quality, stills, audio events, transcripts, notes -> skim/index.json
   describe    fill each kept shot's "looks" (ollama | sheets for Claude | --import JSON)
+  emotion     tone per line: CPU prosody, optional voice/face models, Claude worksheet; flags sarcasm/deadpan
   search      keyword search over the index
   storyboard  render skim/storyboard.html from skim/options.json
   cut         ffmpeg rough cut of one option -> skim/out/<id>-rough.mp4
@@ -52,6 +53,7 @@ DEFAULTS = {
     "vision": {"backend": "ollama", "ollama_url": "http://127.0.0.1:11434", "model": "qwen2.5vl:7b"},
     "sheet": {"cols": 4, "rows": 3, "cell_width": 480},
     "export": {"fps": 30, "format": "16:9"},
+    "emotion": {"voice_model": "iic/emotion2vec_plus_base", "face_model": "enet_b0_8_best_afew"},
 }
 FORMATS = {"16:9": (1920, 1080), "9:16": (1080, 1920), "1:1": (1080, 1080), "4:5": (1080, 1350)}
 LAUGH_RE = re.compile(r"(\[(laughter|laughs?|laughing)\]|\((laughs?|laughing|laughter)\)|\b(ha){2,}\b|\bhaha+\b|\blol\b)", re.I)
@@ -531,6 +533,8 @@ def score(s):
         v += 0.25
     if "laughter" in s.get("audio", []):
         v += 0.15
+    if (s.get("emotion") or {}).get("flags"):
+        v += 0.1  # mismatches (sarcasm, deadpan) are often the best bits
     if s.get("said"):
         v += 0.05
     if s.get("looks"):
@@ -659,6 +663,280 @@ def cmd_describe(args):
     proj.progress("describe", len(todo), len(todo), "done")
     print(f"described {len(todo)} shots with {vcfg['model']}")
 
+# ---------- emotion ----------
+# Three readings per transcript segment: words (what's said), voice (how it sounds), face (how it looks).
+# Agreement makes a solid tag; disagreement between a positive and a negative reading is the sarcasm/irony hint.
+# Claude alone covers words + faces (contact sheets) + CPU prosody; local models add real voice tone and better faces.
+
+POSITIVE = {"happy", "joy", "amused", "amusement", "excited", "excitement", "love", "admiration", "approval", "gratitude",
+            "optimism", "pride", "relief", "playful", "warm", "delighted", "content"}
+NEGATIVE = {"angry", "anger", "annoyed", "annoyance", "sad", "sadness", "disgusted", "disgust", "fearful", "fear",
+            "disappointed", "disappointment", "disapproval", "frustrated", "grief", "nervous", "contempt", "bored", "irritated"}
+NEUTRALISH = {"neutral", "calm", "flat", "deadpan", "other", "unknown", "<unk>"}
+# emotion2vec labels look like "生气/angry"; keep the English half.
+VOICE_ALIASES = {"angry": "angry", "happy": "happy", "sad": "sad", "neutral": "neutral", "fearful": "fearful",
+                 "surprised": "surprised", "disgusted": "disgusted", "other": "other", "unknown": "unknown"}
+
+
+def valence(label):
+    if not label:
+        return 0
+    label = str(label).lower().split("/")[-1].strip()
+    if label in POSITIVE:
+        return 1
+    if label in NEGATIVE:
+        return -1
+    return 0
+
+
+def seg_key(clip, seg):
+    return f"{clip['id']}@{seg['start']:.2f}"
+
+
+def segment_pcm(path, start, end, rate=16000):
+    r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-ss", f"{start:.3f}", "-t", f"{max(0.05, end - start):.3f}",
+                        "-i", path, "-vn", "-ac", "1", "-ar", str(rate), "-f", "s16le", "-"], capture_output=True)
+    return r.stdout if r.returncode == 0 else b""
+
+
+def prosody(pcm, text, dur, np, rate=16000):
+    """Cheap, CPU-only tone hints: loudness, loudness swing, pitch and pitch swing, words per second.
+    'flat' means little pitch and loudness movement: deadpan, tired, or reading."""
+    words = len(re.findall(r"\w+", text))
+    out = {"wps": round(words / dur, 2) if dur > 0 else None, "db": None, "db_swing": None, "pitch": None, "pitch_swing": None, "style": None}
+    if not np or len(pcm) < rate // 5 * 2:
+        return out
+    x = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+    hop, win = rate // 100, rate // 25  # 10 ms hop, 40 ms window
+    frames = np.lib.stride_tricks.sliding_window_view(x, win)[::hop]
+    rms = np.sqrt((frames ** 2).mean(axis=1) + 1e-12)
+    db = 20 * np.log10(rms)
+    voiced = db > (db.max() - 30)
+    pitches = []
+    lo, hi = rate // 500, rate // 70  # 70..500 Hz
+    for f in frames[voiced][::3]:
+        f = f - f.mean()
+        ac = np.correlate(f, f, mode="full")[win - 1:]
+        if ac[0] <= 0:
+            continue
+        seg = ac[lo:hi]
+        k = int(np.argmax(seg))
+        if seg[k] / ac[0] > 0.35:
+            pitches.append(rate / (lo + k))
+    out["db"] = round(float(np.median(db[voiced])), 1) if voiced.any() else None
+    out["db_swing"] = round(float(np.percentile(db[voiced], 90) - np.percentile(db[voiced], 10)), 1) if voiced.sum() > 5 else None
+    if len(pitches) >= 5:
+        p = np.array(pitches)
+        out["pitch"] = round(float(np.median(p)), 1)
+        out["pitch_swing"] = round(float(np.std(np.log2(p)) * 12), 2)  # semitones
+    if out["pitch_swing"] is not None and out["db_swing"] is not None:
+        if out["pitch_swing"] < 1.2 and out["db_swing"] < 9:
+            out["style"] = "flat"
+        elif out["pitch_swing"] > 3.0 or out["db_swing"] > 18:
+            out["style"] = "animated"
+        else:
+            out["style"] = "normal"
+    return out
+
+
+def models_available():
+    return {"voice": bool(try_import("funasr")), "face": bool(try_import("hsemotion"))}
+
+
+def voice_model(cfg, _cache={}):
+    if "m" not in _cache:
+        funasr = try_import("funasr")
+        _cache["m"] = funasr.AutoModel(model=cfg.get("voice_model", "iic/emotion2vec_plus_base"), disable_update=True) if funasr else None
+    return _cache["m"]
+
+
+def voice_emotion(cfg, wav_path):
+    m = voice_model(cfg)
+    if not m:
+        return None
+    res = m.generate(wav_path, granularity="utterance", extract_embedding=False)
+    if not res:
+        return None
+    labels, scores = res[0].get("labels", []), res[0].get("scores", [])
+    if not labels:
+        return None
+    k = max(range(len(scores)), key=lambda i: scores[i])
+    label = str(labels[k]).split("/")[-1].strip().lower()
+    return {"label": VOICE_ALIASES.get(label, label), "score": round(float(scores[k]), 3), "by": "emotion2vec"}
+
+
+def face_emotion(cfg, still, cv2, _cache={}):
+    hs = try_import("hsemotion")
+    if not hs or not cv2:
+        return None
+    if "rec" not in _cache:
+        from hsemotion.facial_emotions import HSEmotionRecognizer
+        _cache["rec"] = HSEmotionRecognizer(model_name=cfg.get("face_model", "enet_b0_8_best_afew"), device="cpu")
+        _cache["det"] = cv2.CascadeClassifier(os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml"))
+    img = cv2.imread(still)
+    if img is None:
+        return None
+    faces = _cache["det"].detectMultiScale(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), 1.1, 5, minSize=(48, 48))
+    if len(faces) == 0:
+        return None
+    x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
+    label, scores = _cache["rec"].predict_emotions(cv2.cvtColor(img[y:y + h, x:x + w], cv2.COLOR_BGR2RGB), logits=False)
+    return {"label": str(label).lower(), "score": round(float(max(scores)), 3), "by": "hsemotion"}
+
+
+def fuse(reading):
+    """reading: {words, voice, face, prosody, laugh} -> tags and flags."""
+    labels = {k: (reading.get(k) or {}).get("label") if isinstance(reading.get(k), dict) else reading.get(k) for k in ("words", "voice", "face")}
+    vals = {k: valence(v) for k, v in labels.items() if v}
+    tags = sorted({str(v).lower().split("/")[-1] for v in labels.values() if v and str(v).lower() not in NEUTRALISH})
+    flags = []
+    style = (reading.get("prosody") or {}).get("style")
+    pos = [k for k, v in vals.items() if v > 0]
+    neg = [k for k, v in vals.items() if v < 0]
+    if pos and neg:
+        flags.append(f"mismatch: {'+'.join(pos)} positive vs {'+'.join(neg)} negative (sarcasm/irony?)")
+    elif vals.get("words", 0) > 0 and style == "flat" and not reading.get("laugh"):
+        flags.append("mismatch: positive words, flat delivery (deadpan/sarcasm?)")
+    if flags:
+        tags.append("possible-sarcasm")
+    if style == "flat" and not tags:
+        tags.append("deadpan")
+    if style == "animated":
+        tags.append("animated")
+    agree = len(vals) >= 2 and (len(set(vals.values())) == 1)
+    return {"labels": {k: v for k, v in labels.items() if v}, "tags": sorted(set(tags)), "flags": flags,
+            "confidence": "high" if agree and len(vals) >= 2 else ("low" if len(vals) <= 1 else "mixed")}
+
+
+EMO_KINDS = {"angry", "possible-sarcasm", "deadpan", "sad", "excited", "amused", "happy", "surprised", "annoyed", "animated"}
+
+
+def roll_up(idx):
+    for c in idx["clips"]:
+        for s in c["shots"]:
+            segs = [g for g in c.get("transcript", []) if g["end"] > s["in"] and g["start"] < s["out"] and g.get("emotion")]
+            face = s.get("face")
+            tags, flags = set(), []
+            for g in segs:
+                tags |= set(g["emotion"]["tags"])
+                flags += g["emotion"]["flags"]
+            if face and face.get("label") and face["label"] not in NEUTRALISH:
+                tags.add(face["label"])
+            s["kind"] = [k for k in s["kind"] if k not in EMO_KINDS]  # re-derived every time, never stale
+            if segs or face:
+                s["emotion"] = {"tags": sorted(tags), "flags": flags[:4]}
+                s["kind"] += [t for t in sorted(tags) if t in EMO_KINDS]
+
+
+def cmd_emotion(args):
+    need("ffmpeg")
+    proj = Project(args.project)
+    idx = proj.index()
+    by_key = {seg_key(c, g): (c, g) for c in idx["clips"] for g in c.get("transcript", [])}
+    if args.import_file:
+        data = read_json(args.import_file)
+        if not isinstance(data, dict):
+            die(f"{args.import_file}: expected {{segment_key: {{words, face, voice?}}}}")
+        shots = shot_by_id(idx)
+        n = 0
+        for key, d in data.items():
+            if key in shots and isinstance(d, dict) and d.get("face"):
+                shots[key][1]["face"] = {"label": str(d["face"]).lower(), "by": "claude"}
+                n += 1
+                continue
+            if key not in by_key or not isinstance(d, dict):
+                continue
+            c, g = by_key[key]
+            for k in ("words", "voice", "face"):
+                if d.get(k):
+                    g.setdefault("reading", {})[k] = {"label": str(d[k]).lower(), "by": "claude"}
+            if d.get("note"):
+                g.setdefault("reading", {})["note"] = str(d["note"])[:160]
+            n += 1
+        idx = _fuse_all(idx)
+        write_json(proj.p("index.json"), idx)
+        print(f"imported {n} readings")
+        return
+
+    np, cv2 = try_import("numpy"), try_import("cv2")
+    have = models_available()
+    backend = args.backend
+    if backend == "auto":
+        backend = "models" if have["voice"] or have["face"] else "claude"
+    if backend == "models" and not (have["voice"] or have["face"]):
+        die("no emotion models installed (pip install funasr for voice, hsemotion for faces); use --backend claude")
+    ecfg = proj.config.get("emotion", {})
+    segs = [(c, g) for c in idx["clips"] for g in c.get("transcript", []) if args.redo or "prosody" not in g]
+    tmp = proj.p("tmp")
+    os.makedirs(tmp, exist_ok=True)
+    for i, (c, g) in enumerate(segs, 1):
+        proj.progress("emotion", i - 1, len(segs), seg_key(c, g))
+        src = os.path.join(proj.root, c["file"])
+        pcm = segment_pcm(src, g["start"], g["end"])
+        g["prosody"] = prosody(pcm, g["text"], g["end"] - g["start"], np)
+        g["laugh"] = bool(LAUGH_RE.search(g["text"]))
+        if backend == "models" and have["voice"] and pcm:
+            wav = os.path.join(tmp, "seg.wav")
+            with open(wav, "wb") as f:
+                f.write(_wav_header(len(pcm)) + pcm)
+            try:
+                v = voice_emotion(ecfg, wav)
+                if v:
+                    g.setdefault("reading", {})["voice"] = v
+            except Exception as e:
+                log(f"{seg_key(c, g)}: voice model failed: {e}")
+    if backend == "models" and have["face"]:
+        for c, s in all_shots(idx, kept_only=True):
+            if s["stills"] and (args.redo or not s.get("face")):
+                try:
+                    f = face_emotion(ecfg, os.path.join(proj.root, s["stills"][len(s["stills"]) // 2]), cv2)
+                    if f:
+                        s["face"] = f
+                except Exception as e:
+                    log(f"{s['id']}: face model failed: {e}")
+    shutil.rmtree(tmp, ignore_errors=True)
+    idx = _fuse_all(idx)
+    write_json(proj.p("index.json"), idx)
+    proj.progress("emotion", len(segs), len(segs), "done")
+
+    # What Claude still has to read: words always; faces when no face model ran; voice it can't hear, so prosody stands in.
+    todo = []
+    for c in idx["clips"]:
+        for g in c.get("transcript", []):
+            r = g.get("reading", {})
+            if args.redo or "words" not in r:
+                shot = next((s for s in c["shots"] if s["in"] <= g["start"] < s["out"]), None)
+                todo.append({"key": seg_key(c, g), "text": g["text"], "start": g["start"], "end": g["end"],
+                             "prosody": g.get("prosody"), "voice_model": r.get("voice"), "shot": shot["id"] if shot else None,
+                             "face_needed": bool(shot and shot["stills"] and not shot.get("face"))})
+    write_json(proj.p("emotion_todo.json"), {"segments": todo})
+    print(f"prosody for {len(segs)} segments; models: voice={'on' if backend == 'models' and have['voice'] else 'off'}, "
+          f"face={'on' if backend == 'models' and have['face'] else 'off'}; {len(todo)} segments left for Claude -> skim/emotion_todo.json")
+    if todo:
+        print("Fill {key: {words, face?, voice?, note?}} (and {shot_id: {face}} for faces) and run: moonroom-skim emotion --import <file>")
+
+
+def _wav_header(n, rate=16000):
+    import struct
+    return b"RIFF" + struct.pack("<I", 36 + n) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 1, rate, rate * 2, 2, 16) + b"data" + struct.pack("<I", n)
+
+
+def _fuse_all(idx):
+    for c in idx["clips"]:
+        shots = c["shots"]
+        for g in c.get("transcript", []):
+            r = dict(g.get("reading", {}))
+            shot = next((s for s in shots if s["in"] <= g["start"] < s["out"]), None)
+            if shot and shot.get("face") and "face" not in r:
+                r["face"] = shot["face"]
+            if not r and not g.get("prosody"):
+                continue
+            g["emotion"] = fuse({**r, "prosody": g.get("prosody"), "laugh": g.get("laugh")})
+    roll_up(idx)
+    for _, s in all_shots(idx):
+        s["score"] = score(s)
+    return idx
+
 # ---------- search ----------
 
 def cmd_search(args):
@@ -670,13 +948,15 @@ def cmd_search(args):
         if args.kind and args.kind not in s["kind"]:
             continue
         fields = {"looks": (s.get("looks") or "").lower(), "said": s.get("said", "").lower(),
-                  "notes": " ".join(s.get("notes", [])).lower(), "kind": " ".join(s["kind"]).lower()}
-        weights = {"looks": 3, "notes": 3, "kind": 2, "said": 1}
+                  "notes": " ".join(s.get("notes", [])).lower(), "kind": " ".join(s["kind"]).lower(),
+                  "feel": " ".join((s.get("emotion") or {}).get("tags", [])).lower()}
+        weights = {"looks": 3, "notes": 3, "kind": 2, "said": 1, "feel": 3}
         sc = sum(weights[f] * text.count(t) for t in terms for f, text in fields.items())
         if sc or not terms:
             hits.append((sc + s["score"], c, s))
     hits.sort(key=lambda h: -h[0])
     rows = [{"shot": s["id"], "file": c["file"], "in": s["in"], "out": s["out"], "score": s["score"], "kind": s["kind"],
+             "emotion": (s.get("emotion") or {}).get("tags", []),
              "looks": s.get("looks"), "said": s.get("said", "")[:120], "notes": s.get("notes", [])} for _, c, s in hits[: args.limit]]
     if args.json:
         print(json.dumps(rows, indent=2))
@@ -943,7 +1223,7 @@ def cmd_status(args):
     looked = [s for s in kept if s.get("looks")]
     opts = read_json(proj.p("options.json"), {}).get("options", [])
     print(f"clips {len(idx['clips'])} · shots {len(shots)} · kept {len(kept)} · described {len(looked)}/{len(kept)} · "
-          f"funny {sum('funny' in s['kind'] for s in kept)} · noted {sum(bool(s.get('notes')) for s in kept)} · options {len(opts)}")
+          f"funny {sum('funny' in s['kind'] for s in kept)} · feel-tagged {sum(bool((s.get('emotion') or {}).get('tags')) for s in kept)} · noted {sum(bool(s.get('notes')) for s in kept)} · options {len(opts)}")
     for c in idx["clips"]:
         flags = " VFR" if c.get("vfr") else ""
         print(f"  {c['file']}: {tc(c['duration'])}, {len(c['shots'])} shots, {len(c['transcript'])} transcript segments{flags}")
@@ -968,6 +1248,10 @@ def main(argv=None):
     s.add_argument("--limit", type=int, default=15)
     s.add_argument("--all", action="store_true", help="include shots the quality filter dropped")
     s.add_argument("--json", action="store_true")
+    s = sub.add_parser("emotion")
+    s.add_argument("--backend", choices=["auto", "models", "claude"], default="auto")
+    s.add_argument("--import", dest="import_file")
+    s.add_argument("--redo", action="store_true")
     sub.add_parser("storyboard")
     for name in ("cut", "hyperframes"):
         s = sub.add_parser(name)
@@ -979,7 +1263,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         {"init": cmd_init, "scan": cmd_scan, "describe": cmd_describe, "search": cmd_search, "storyboard": cmd_storyboard,
-         "cut": cmd_cut, "hyperframes": cmd_hyperframes, "status": cmd_status}[args.cmd](args)
+         "cut": cmd_cut, "hyperframes": cmd_hyperframes, "status": cmd_status, "emotion": cmd_emotion}[args.cmd](args)
     except RuntimeError as e:
         die(str(e))
 

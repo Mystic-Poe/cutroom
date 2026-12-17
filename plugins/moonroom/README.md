@@ -21,8 +21,9 @@ Requirements:
 - `ffmpeg`, `python3` (3.11+), `node` 22+.
 - Optional, in a venv (point `MOONROOM_PYTHON` at its python):
   - `pip install opencv-python-headless numpy`: quality scores and contact sheets;
-  - `pip install faster-whisper`: transcripts when there's no `.srt`/`.json` sidecar.
-- Optional: Ollama with a vision model (default `qwen2.5vl:7b`; set it in `skim/config.json`) for shot descriptions on your GPU.
+  - `pip install faster-whisper`: transcripts when there's no `.srt`/`.json` sidecar;
+  - `pip install funasr hsemotion`: voice and face emotion models (optional; Claude covers both otherwise).
+- Optional: Ollama with a vision model for shot descriptions on your GPU. Set it in `skim/config.json`; on an 8GB card use `qwen2.5vl:3b` (fast) or `moondream`. The default `qwen2.5vl:7b` is a tight fit.
 
 ## Use
 
@@ -49,6 +50,18 @@ Or drive it directly: `moonroom-skim -C <folder> scan|describe|search|storyboard
 ```
 
 Transcript sidecars (`talk.srt`, `talk.json` with `segments`) next to a clip or in `skim/transcripts/` are used before Whisper.
+
+## Emotion layer
+`moonroom-skim emotion` tags every transcript line, then rolls the tags up to shots so you can search them (`/skim search sarcasm`, `--kind angry`).
+
+Three readings per line:
+- **Words:** Claude, always.
+- **Face:** the HSEmotion model if installed, else Claude from the contact sheets.
+- **Voice:** emotion2vec+ if installed (`pip install funasr`). Without it, CPU prosody stands in: pitch and loudness swing give flat, normal or animated delivery.
+
+Agreeing readings make a solid tag. A positive reading against a negative one, or positive words in a flat delivery, gets flagged `possible-sarcasm`. Flat delivery with nothing else gets `deadpan`. Treat these as hints. Emotion models do much better on acted lab audio than on real footage, so the cross-check matters more than any single label.
+
+So it all works with Claude alone, and the models are a bonus on machines that can run them. emotion2vec+ base and HSEmotion both fit easily on an 8GB card.
 
 ## Vision backends
 - **ollama** (default): local VLM on your GPU. Each kept shot's middle still goes to `POST /api/generate`; nothing leaves the machine.
